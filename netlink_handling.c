@@ -6,7 +6,10 @@
 #include <asm/types.h>
 #include <linux/rtnetlink.h>
 #include <string.h>
-
+#include <sys/ioctl.h>
+#include <errno.h>
+#include <arpa/inet.h>
+#include <net/if_arp.h>
 
 int main()
 {
@@ -18,6 +21,17 @@ int main()
 	struct msghdr msg;
 	int sequence_number = 0;
 	int size;
+
+	struct ndmsg ndm;
+	struct ifconf ifc;
+	struct ifreq *ifr;
+	char buffer[1024];
+	int len;
+
+	struct {
+		struct nlmsghdr nlh;
+		struct ndmsg ndm;
+	} req;
 
 	nh = (struct nlmsghdr *)buf;
 
@@ -34,6 +48,87 @@ int main()
 	if (bind(sock_fd, (struct sockaddr *) &sa, sizeof(sa)) < 0) {
 		perror("bind");
 		return 1;
+	}
+
+	memset(&req, 0, sizeof(req));
+	req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
+	req.nlh.nlmsg_type = RTM_GETNEIGH;
+	req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	req.nlh.nlmsg_seq = 1;
+	req.nlh.nlmsg_pid = getpid();
+
+	req.ndm.ndm_family = AF_INET;
+
+	if (send(sock_fd, &req, req.nlh.nlmsg_len, 0) < 0) {
+		perror("send");
+		return 1;
+	}
+
+	int finished = 1;
+
+	while (finished && (len = recv(sock_fd, buf, sizeof(buf), 0)) > 0) {
+		struct nlmsghdr *nh = (struct nlmsghdr *)buf;
+
+		for (; NLMSG_OK(nh, len); nh = NLMSG_NEXT(nh, len)) {
+
+			if (nh->nlmsg_type == NLMSG_DONE) {
+			 	finished = 0;
+				break;
+			}
+
+			if (nh->nlmsg_type == NLMSG_ERROR) {
+				perror("Netlink Error");
+				return 1;
+			}
+
+			if (nh->nlmsg_type == RTM_NEWNEIGH) {
+				struct ndmsg *ndm = (struct ndmsg *)NLMSG_DATA(nh);
+				int attr_len = nh->nlmsg_len - NLMSG_LENGTH(sizeof(struct ndmsg));
+				// we take ndm address, cast to char*, adding size of structure with alignment and casting back to struct rtattr *
+				struct rtattr *rta = (struct rtattr *)((char *)ndm + NLMSG_ALIGN(sizeof(struct ndmsg)));
+				struct rtattr *tb[NDA_MAX + 1];
+				memset(tb, 0, sizeof(tb));
+
+				while (RTA_OK(rta, attr_len)) {
+					if (rta->rta_type <= NDA_MAX) {
+						tb[rta->rta_type] = rta;
+					}
+					rta = RTA_NEXT(rta, attr_len);
+				}
+
+				if (tb[NDA_DST] && tb[NDA_LLADDR]) {
+					char ip_str[INET_ADDRSTRLEN];
+					unsigned char *mac;
+					inet_ntop(AF_INET, RTA_DATA(tb[NDA_DST]), ip_str, sizeof(ip_str));
+					mac = (unsigned char *)RTA_DATA(tb[NDA_LLADDR]);
+
+					printf("Interface: %d | IP: %-15s | MAC: %02x:%02x:%02x:%02x:%02x:%02x\n", 
+							ndm->ndm_ifindex, ip_str, 
+							mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+				}
+			}
+		}
+	}
+
+	ifc.ifc_len = sizeof(buffer);
+	ifc.ifc_buf = buffer;
+
+	if (ioctl(sock_fd, SIOCGIFCONF, &ifc) == -1) {
+		perror("ioctl error");
+		close(sock_fd);
+		return 1;
+	}
+
+	ifr = ifc.ifc_req;
+	int num_interfaces = ifc.ifc_len / sizeof(struct ifreq);
+
+	for (int i = 0; i < num_interfaces; i++) {
+		struct ifreq *item = &ifr[i];
+		//getting address
+		struct sockaddr_in *addr = (struct sockaddr_in *)&item->ifr_addr;
+		char *ip_str = inet_ntoa(addr->sin_addr);
+
+		printf("%-10s %-20s \n", item->ifr_name, ip_str);
 	}
 
 	struct sockaddr_nl dest_addr;
@@ -55,11 +150,11 @@ int main()
 	iov.iov_len = nh->nlmsg_len;
 
 	while (1) {
-		msg = (struct msghdr) { 
+		msg = (struct msghdr) {
 			.msg_name = &dest_addr,
-			.msg_namelen = sizeof(dest_addr), 
-			.msg_iov = &iov, 
-			.msg_iovlen = 1 
+			.msg_namelen = sizeof(dest_addr),
+			.msg_iov = &iov,
+			.msg_iovlen = 1
 		};
 
 		if (sendmsg(sock_fd, &msg, 0) < 0) {
